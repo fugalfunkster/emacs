@@ -2356,6 +2356,13 @@ file lives under =~/.emacs.d-local/=, which is machine-local, and
 records prompt text, never prints, and always exits 0: a broken hook must
 never break the agent.
 
+=SessionStart= also writes a resume record, =bebop-resume/NAME.json=,
+holding the conversation id and the folder Claude started in. The event
+file cannot serve here: a plain relaunch truncates it. The record is the
+conversation =claude --resume= reattaches (see Session resume). A
+=claude -p= that an agent runs inside its pane inherits =BEBOP_SESSION=,
+so only the interactive CLI entrypoint writes the record.
+
 #+begin_src python :tangle bin/bebop-hook :shebang "#!/usr/bin/env python3" :mkdirp yes
 """bebop-hook: append one Claude Code hook event to the session's event file.
 
@@ -2372,6 +2379,8 @@ import time
 
 EVENTS_DIR = os.path.expanduser(
     os.environ.get("BEBOP_EVENTS_DIR", "~/.emacs.d-local/bebop-events"))
+RESUME_DIR = os.path.expanduser(
+    os.environ.get("BEBOP_RESUME_DIR", "~/.emacs.d-local/bebop-resume"))
 
 
 def session_name():
@@ -2438,12 +2447,32 @@ def record(p):
     return r
 
 
+def record_resume(name, p):
+    """Save the conversation id and start folder that resume needs."""
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") != "cli":
+        return
+    if not (p.get("session_id") and p.get("cwd")):
+        return
+    os.makedirs(RESUME_DIR, exist_ok=True)
+    path = os.path.join(RESUME_DIR, name + ".json")
+    with open(path + ".tmp", "w") as f:
+        json.dump({"id": p["session_id"], "cwd": p["cwd"],
+                   "tp": p.get("transcript_path"),
+                   "t": int(time.time() * 1000)}, f)
+    os.replace(path + ".tmp", path)
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
         name = session_name()
         if not name:
             return
+        if payload.get("hook_event_name") == "SessionStart":
+            try:
+                record_resume(name, payload)
+            except Exception:
+                pass
         os.makedirs(EVENTS_DIR, exist_ok=True)
         path = os.path.join(EVENTS_DIR, name + ".jsonl")
         mode = "w" if payload.get("hook_event_name") == "SessionStart" else "a"
@@ -3424,6 +3453,47 @@ Return non-nil when the row must be drawn again."
     changed))
 #+end_src
 
+The live snapshot: the names of the live sessions, written whenever they
+change, so that after a crash or power cut =bebop-revive= knows what was
+running. Emacs has nothing in memory after a reboot, so each boot writes
+its own file, named by the boot time (the start of PID 1). The new boot
+cannot overwrite the list from the boot before. Only the three newest
+files are kept.
+
+#+begin_src emacs-lisp
+(defcustom bebop-live-snapshot-dir (expand-file-name "~/.emacs.d-local/bebop-live/")
+  "Directory for the per-boot snapshots of live session names."
+  :type 'directory
+  :group 'bebop)
+
+(defvar bebop--live-snapshot-last nil
+  "The name list the snapshot file last received.")
+
+(defun bebop--boot-id ()
+  "This boot's start time in whole seconds, as a string, or nil."
+  (when-let ((start (alist-get 'start (process-attributes 1))))
+    (number-to-string (time-convert start 'integer))))
+
+(defun bebop--live-snapshot ()
+  "Write the live session names to this boot's snapshot when they changed."
+  (let ((names (sort (mapcar #'car bebop--live-sessions) #'string<))
+        (boot (bebop--boot-id)))
+    (when (and boot (not (equal names bebop--live-snapshot-last)))
+      (condition-case err
+          (progn
+            (make-directory bebop-live-snapshot-dir t)
+            (with-temp-file (expand-file-name (concat boot ".eld")
+                                              bebop-live-snapshot-dir)
+              (prin1 names (current-buffer)))
+            (setq bebop--live-snapshot-last names)
+            (dolist (old (nthcdr 3 (nreverse (directory-files
+                                              bebop-live-snapshot-dir t
+                                              "\\`[0-9]+\\.eld\\'"))))
+              (delete-file old)))
+        (error (message "Bebop: live snapshot failed: %s"
+                        (error-message-string err)))))))
+#+end_src
+
 The sweep: every known pair, its pane captured. It handles transient
 pane-id misses and the gone threshold before it calls
 =bebop--handle-orphan=, and it makes sure the event watches still run.
@@ -3432,6 +3502,7 @@ pane-id misses and the gone threshold before it calls
 (defun bebop--poll-all ()
   "Sweep all known pairs and update their status. Re-render if anything changed."
   (bebop--events-watch-ensure)
+  (bebop--live-snapshot)
   (when bebop--live-sessions
     (let ((changed nil)
           (orphans nil))
@@ -4436,16 +4507,14 @@ replaces this list again with the full setlist cheatsheet when it loads.
 At-point action commands and navigation over both entry kinds.
 
 #+begin_src emacs-lisp
-(defun bebop-resume-at-point ()
+(defun bebop-resume-at-point (&optional fresh)
   "Resume the on-deck session at point, or call `bebop-resume' interactively.
 When point is on an on-deck line (has `bebop-on-deck-name' text property),
 call `bebop-resume' with that name pre-filled.  Otherwise call `bebop-resume'
-with no argument."
-  (interactive)
-  (let ((name (get-text-property (point) 'bebop-on-deck-name)))
-    (if name
-        (bebop-resume name)
-      (bebop-resume))))
+with no argument.  With a prefix argument FRESH, start a new conversation
+instead of continuing the last one."
+  (interactive "P")
+  (bebop-resume (get-text-property (point) 'bebop-on-deck-name) fresh))
 
 (defun bebop--dashboard-entry-at-point-p ()
   "Return non-nil if point is on a navigable dashboard entry line."
@@ -5514,10 +5583,12 @@ work (a jam waiting for a resumed agent, a remote machine), and
 switching the active session would swap the composition buffer you
 are typing in (2026-11-06).")
 
-(defun bebop--create-session (name venue-path chart-path &optional launcher)
+(defun bebop--create-session (name venue-path chart-path &optional launcher resume)
   "Create Bebop session NAME with optional VENUE-PATH and CHART-PATH.
 LAUNCHER, if non-nil, overrides the default `claude' invocation.  Pass
 \\='docker to run Claude inside the sandbox defined by `bebop-docker-script'.
+RESUME, if non-nil, is (ID . CWD) from `bebop--resume-record': Claude
+starts in CWD with `--resume ID' and the old conversation continues.
 Registers in `bebop--live-sessions' for dashboard display and polling,
 registers in `bebop--sessions' for chart/venue/pending tracking,
 creates the per-session composition buffer, and starts in pending mode."
@@ -5530,7 +5601,10 @@ creates the per-session composition buffer, and starts in pending mode."
   (when (member name (bebop--tmux-window-list))
     (user-error "tmux window \"%s\" already exists in session \"%s\""
                 name bebop-tmux-session))
-  (let* ((work-dir (expand-file-name (or venue-path "~/Code")))
+  (let* ((resume   (unless (eq launcher 'docker) resume))
+         (work-dir (if resume
+                       (cdr resume)
+                     (expand-file-name (or venue-path "~/Code"))))
          (target   (format "%s:%s" bebop-tmux-session name))
          ;; BEBOP_SESSION carries the session's identity into the agent's
          ;; environment — the hook/skill orientation path keys off it.
@@ -5540,9 +5614,13 @@ creates the per-session composition buffer, and starts in pending mode."
                                  (shell-quote-argument work-dir)
                                  env
                                  (expand-file-name bebop-docker-script))
-                       (format "cd %s && %s claude"
+                       (format "cd %s && %s claude%s"
                                (shell-quote-argument work-dir)
-                               env))))
+                               env
+                               (if resume
+                                   (concat " --resume "
+                                           (shell-quote-argument (car resume)))
+                                 "")))))
     ;; Create the tmux window and launch Claude Code
     (bebop--tmux "new-window" "-t" bebop-tmux-session "-n" name "-a")
     (bebop--tmux "send-keys" "-t" target launch-cmd "Enter")
@@ -5567,7 +5645,8 @@ creates the per-session composition buffer, and starts in pending mode."
     (when (and chart-path (file-exists-p chart-path))
       (find-file-noselect chart-path))
     (bebop--render)
-    (message "Bebop session \"%s\" created." name)))
+    (message "Bebop session \"%s\" %s." name
+             (if resume "resumed its conversation" "created"))))
 
 (defun bebop-new-session ()
   "Create a new Bebop session.
@@ -5864,13 +5943,50 @@ confirms first."
 
 *** Session resume
 
+A resume continues the session's last conversation when =bin/bebop-hook=
+recorded one (see The hook). The record keeps the folder Claude started
+in, as well as the id. Claude files a transcript under its start folder,
+and a session started in =~/Code= that later moved into its venue can
+only be found from =~/Code=. Neither =--continue= nor a =/resume= in the
+venue finds it: the magic-link session was lost this way after the
+2026-11-30 power cut. With no record, or with its transcript gone, the
+resume starts a fresh conversation. A prefix argument on =r= also starts
+a fresh one.
+
 #+begin_src emacs-lisp
-(defun bebop-resume (&optional name)
+(defcustom bebop-resume-dir (expand-file-name "~/.emacs.d-local/bebop-resume/")
+  "Directory where bin/bebop-hook records each session's conversation."
+  :type 'directory
+  :group 'bebop)
+
+(defun bebop--resume-record (name)
+  "The recorded conversation of session NAME as (ID . CWD), or nil.
+Nil when nothing is recorded, or the folder or transcript is gone."
+  (let ((file (expand-file-name
+               (concat (replace-regexp-in-string
+                        "/" "_" (string-remove-prefix "/" name))
+                       ".json")
+               bebop-resume-dir)))
+    (when (file-readable-p file)
+      (condition-case nil
+          (let* ((r (with-temp-buffer
+                      (insert-file-contents file)
+                      (json-parse-buffer :object-type 'plist)))
+                 (id (plist-get r :id))
+                 (cwd (plist-get r :cwd))
+                 (tp (plist-get r :tp)))
+            (when (and (stringp id) (stringp cwd) (file-directory-p cwd)
+                       (stringp tp) (file-exists-p tp))
+              (cons id cwd)))
+        (error nil)))))
+
+(defun bebop-resume (&optional name fresh)
   "Resume a Bebop session using existing artifacts on disk.
 
 Scans bebop-charts-dir and bebop-venues-dir for matching names and
 pre-fills the session creation flow.  NAME may be passed from an
-on-deck dashboard line."
+on-deck dashboard line.  The last conversation continues unless FRESH
+is non-nil or none is recorded (`bebop--resume-record')."
   (let* ((names (bebop--on-deck-names))
          (_ (unless names
               (user-error "No sessions on deck (no charts or venues on disk)")))
@@ -5891,7 +6007,73 @@ on-deck dashboard line."
          (stored   (bebop--session-info chosen))
          (launcher (if bebop-use-docker 'docker
                      (and stored (plist-get stored :launcher)))))
-    (bebop--create-session session-name venue-path chart-path launcher)))
+    (bebop--create-session session-name venue-path chart-path launcher
+                           (unless fresh (bebop--resume-record chosen)))))
+
+(defun bebop--resume-on-deck (name &optional fresh)
+  "Resume on-deck session NAME under its own name, without prompts.
+FRESH as in `bebop-resume'. Returns a plist of :chart, :venue and
+:conversation, the id continued or nil."
+  (let* ((chart (let ((f (expand-file-name (concat name ".org")
+                                           (expand-file-name bebop-charts-dir))))
+                  (when (file-exists-p f) f)))
+         (venue (let ((d (expand-file-name name (expand-file-name bebop-venues-dir))))
+                  (when (file-directory-p d) d)))
+         (stored (bebop--session-info name))
+         (launcher (if bebop-use-docker 'docker
+                     (and stored (plist-get stored :launcher))))
+         (record (unless (or fresh (eq launcher 'docker))
+                   (bebop--resume-record name))))
+    (bebop--create-session name venue chart launcher record)
+    (list :chart chart :venue venue :conversation (car record))))
+#+end_src
+
+=bebop-revive= brings back what a crash or power cut took down: every
+session in the newest live snapshot from an earlier boot (see The live
+snapshot) that is now on deck. Each one continues its conversation where
+a record exists. A name with no chart or venue, such as a plain tmux
+window, cannot be resumed, so the command reports it and skips it.
+
+#+begin_src emacs-lisp
+(defun bebop--previous-live-snapshot ()
+  "Names live at the end of the newest earlier boot, or nil."
+  (let* ((boot (bebop--boot-id))
+         (files (and (file-directory-p bebop-live-snapshot-dir)
+                     (directory-files bebop-live-snapshot-dir t
+                                      "\\`[0-9]+\\.eld\\'")))
+         (prev (car (last (seq-remove
+                           (lambda (f) (equal (file-name-base f) boot))
+                           files)))))
+    (when prev
+      (with-temp-buffer
+        (insert-file-contents prev)
+        (read (current-buffer))))))
+
+(defun bebop-revive ()
+  "Resume every session that was live when this machine last went down."
+  (interactive)
+  (let* ((names (or (bebop--previous-live-snapshot)
+                    (user-error "No live snapshot from an earlier boot")))
+         (deck (bebop--on-deck-names))
+         (todo (seq-filter (lambda (n) (member n deck)) names))
+         (skipped (seq-remove
+                   (lambda (n) (or (member n deck)
+                                   (assoc n bebop--live-sessions)))
+                   names))
+         (resumed nil))
+    (when (or (not (called-interactively-p 'any))
+              (y-or-n-p (format "Revive %d sessions? " (length todo))))
+      (let ((bebop--select-on-create nil))
+        (dolist (name todo)
+          (push (if (plist-get (bebop--resume-on-deck name) :conversation)
+                    name
+                  (concat name " (fresh)"))
+                resumed)))
+      (message "Revived %d: %s%s" (length resumed)
+               (string-join (nreverse resumed) ", ")
+               (if skipped
+                   (format "; not on deck: %s" (string-join skipped ", "))
+                 "")))))
 #+end_src
 
 *** Post-creation associate / dissociate
@@ -9553,27 +9735,21 @@ nothing. A relayed session lands on deck on the host, and =r= on its
 row in the client's remote dashboard brings it up there.
 
 #+begin_src emacs-lisp
-(defun bebop-resume-session (name)
+(defun bebop-resume-session (name &optional fresh)
   "Resume on-deck session NAME without prompts. Returns JSON.
 The citizen form of `bebop-resume', for callers with no minibuffer.
-It does not change the active session (`bebop--select-on-create')."
+It does not change the active session (`bebop--select-on-create').
+The last conversation continues unless FRESH is non-nil."
   (unless (and (stringp name) (not (string-empty-p name)))
     (error "bebop-resume-session: NAME must be a non-empty string"))
   (unless (member name (bebop--on-deck-names))
     (error "bebop-resume-session: %s is not on deck" name))
-  (let* ((chart (let ((f (expand-file-name (concat name ".org")
-                                           (expand-file-name bebop-charts-dir))))
-                  (when (file-exists-p f) f)))
-         (venue (let ((d (expand-file-name name (expand-file-name bebop-venues-dir))))
-                  (when (file-directory-p d) d)))
-         (stored (bebop--session-info name))
-         (launcher (if bebop-use-docker 'docker
-                     (and stored (plist-get stored :launcher)))))
-    (let ((bebop--select-on-create nil))
-      (bebop--create-session name venue chart launcher))
+  (let ((r (let ((bebop--select-on-create nil))
+             (bebop--resume-on-deck name fresh))))
     (json-serialize (list :resumed name
-                          :chart (or chart :null)
-                          :venue (or venue :null)))))
+                          :chart (or (plist-get r :chart) :null)
+                          :venue (or (plist-get r :venue) :null)
+                          :conversation (or (plist-get r :conversation) :null)))))
 #+end_src
 
 *** Kill without prompts

@@ -1104,9 +1104,42 @@ Return non-nil when the row must be drawn again."
                  name (plist-get detail :reason))))
     changed))
 
+(defcustom bebop-live-snapshot-dir (expand-file-name "~/.emacs.d-local/bebop-live/")
+  "Directory for the per-boot snapshots of live session names."
+  :type 'directory
+  :group 'bebop)
+
+(defvar bebop--live-snapshot-last nil
+  "The name list the snapshot file last received.")
+
+(defun bebop--boot-id ()
+  "This boot's start time in whole seconds, as a string, or nil."
+  (when-let ((start (alist-get 'start (process-attributes 1))))
+    (number-to-string (time-convert start 'integer))))
+
+(defun bebop--live-snapshot ()
+  "Write the live session names to this boot's snapshot when they changed."
+  (let ((names (sort (mapcar #'car bebop--live-sessions) #'string<))
+        (boot (bebop--boot-id)))
+    (when (and boot (not (equal names bebop--live-snapshot-last)))
+      (condition-case err
+          (progn
+            (make-directory bebop-live-snapshot-dir t)
+            (with-temp-file (expand-file-name (concat boot ".eld")
+                                              bebop-live-snapshot-dir)
+              (prin1 names (current-buffer)))
+            (setq bebop--live-snapshot-last names)
+            (dolist (old (nthcdr 3 (nreverse (directory-files
+                                              bebop-live-snapshot-dir t
+                                              "\\`[0-9]+\\.eld\\'"))))
+              (delete-file old)))
+        (error (message "Bebop: live snapshot failed: %s"
+                        (error-message-string err)))))))
+
 (defun bebop--poll-all ()
   "Sweep all known pairs and update their status. Re-render if anything changed."
   (bebop--events-watch-ensure)
+  (bebop--live-snapshot)
   (when bebop--live-sessions
     (let ((changed nil)
           (orphans nil))
