@@ -1319,9 +1319,12 @@ FRESH as in `bebop-resume'. Returns a plist of :chart, :venue and
   (let* ((names (or (bebop--previous-live-snapshot)
                     (user-error "No live snapshot from an earlier boot")))
          (deck (bebop--on-deck-names))
-         (todo (seq-filter (lambda (n) (member n deck)) names))
+         (todo (seq-filter (lambda (n) (or (member n deck)
+                                           (and (not (assoc n bebop--live-sessions))
+                                                (bebop--resume-record n))))
+                           names))
          (skipped (seq-remove
-                   (lambda (n) (or (member n deck)
+                   (lambda (n) (or (member n todo)
                                    (assoc n bebop--live-sessions)))
                    names))
          (resumed nil)
@@ -1331,9 +1334,13 @@ FRESH as in `bebop-resume'. Returns a plist of :chart, :venue and
       (let ((bebop--select-on-create nil))
         (dolist (name todo)
           (condition-case err
-              (push (if (plist-get (bebop--resume-on-deck name) :conversation)
-                        name
-                      (concat name " (fresh)"))
+              (push (cond ((not (member name deck))
+                           (bebop--create-session name nil nil nil
+                                                  (bebop--resume-record name))
+                           name)
+                          ((plist-get (bebop--resume-on-deck name) :conversation)
+                           name)
+                          (t (concat name " (fresh)")))
                     resumed)
             (error (push (format "%s (%s)" name (error-message-string err))
                          failed)))))
@@ -1343,7 +1350,7 @@ FRESH as in `bebop-resume'. Returns a plist of :chart, :venue and
                    (format "; failed: %s" (string-join (nreverse failed) ", "))
                  "")
                (if skipped
-                   (format "; not on deck: %s" (string-join skipped ", "))
+                   (format "; cannot resume: %s" (string-join skipped ", "))
                  "")))))
 
 (defcustom bebop-revive-on-startup t

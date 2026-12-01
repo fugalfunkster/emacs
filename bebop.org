@@ -6030,9 +6030,11 @@ FRESH as in `bebop-resume'. Returns a plist of :chart, :venue and
 
 =bebop-revive= brings back what a crash or power cut took down: every
 session in the newest live snapshot from an earlier boot (see The live
-snapshot) that is now on deck. Each one continues its conversation where
-a record exists. A name with no chart or venue, such as a plain tmux
-window, cannot be resumed, so the command reports it and skips it.
+snapshot) that is not running now. Each one continues its conversation
+where a record exists. A session with no chart or venue, such as the
+=bebop= utility session, comes back from its record alone, in the folder
+its conversation started in. A session with neither a chart, a venue
+nor a record cannot be resumed, so the command reports it and skips it.
 
 #+begin_src emacs-lisp
 (defun bebop--previous-live-snapshot ()
@@ -6055,9 +6057,12 @@ window, cannot be resumed, so the command reports it and skips it.
   (let* ((names (or (bebop--previous-live-snapshot)
                     (user-error "No live snapshot from an earlier boot")))
          (deck (bebop--on-deck-names))
-         (todo (seq-filter (lambda (n) (member n deck)) names))
+         (todo (seq-filter (lambda (n) (or (member n deck)
+                                           (and (not (assoc n bebop--live-sessions))
+                                                (bebop--resume-record n))))
+                           names))
          (skipped (seq-remove
-                   (lambda (n) (or (member n deck)
+                   (lambda (n) (or (member n todo)
                                    (assoc n bebop--live-sessions)))
                    names))
          (resumed nil)
@@ -6067,9 +6072,13 @@ window, cannot be resumed, so the command reports it and skips it.
       (let ((bebop--select-on-create nil))
         (dolist (name todo)
           (condition-case err
-              (push (if (plist-get (bebop--resume-on-deck name) :conversation)
-                        name
-                      (concat name " (fresh)"))
+              (push (cond ((not (member name deck))
+                           (bebop--create-session name nil nil nil
+                                                  (bebop--resume-record name))
+                           name)
+                          ((plist-get (bebop--resume-on-deck name) :conversation)
+                           name)
+                          (t (concat name " (fresh)")))
                     resumed)
             (error (push (format "%s (%s)" name (error-message-string err))
                          failed)))))
@@ -6079,7 +6088,7 @@ window, cannot be resumed, so the command reports it and skips it.
                    (format "; failed: %s" (string-join (nreverse failed) ", "))
                  "")
                (if skipped
-                   (format "; not on deck: %s" (string-join skipped ", "))
+                   (format "; cannot resume: %s" (string-join skipped ", "))
                  "")))))
 #+end_src
 
