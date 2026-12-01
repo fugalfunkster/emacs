@@ -1324,20 +1324,66 @@ FRESH as in `bebop-resume'. Returns a plist of :chart, :venue and
                    (lambda (n) (or (member n deck)
                                    (assoc n bebop--live-sessions)))
                    names))
-         (resumed nil))
+         (resumed nil)
+         (failed nil))
     (when (or (not (called-interactively-p 'any))
               (y-or-n-p (format "Revive %d sessions? " (length todo))))
       (let ((bebop--select-on-create nil))
         (dolist (name todo)
-          (push (if (plist-get (bebop--resume-on-deck name) :conversation)
-                    name
-                  (concat name " (fresh)"))
-                resumed)))
-      (message "Revived %d: %s%s" (length resumed)
+          (condition-case err
+              (push (if (plist-get (bebop--resume-on-deck name) :conversation)
+                        name
+                      (concat name " (fresh)"))
+                    resumed)
+            (error (push (format "%s (%s)" name (error-message-string err))
+                         failed)))))
+      (message "Revived %d: %s%s%s" (length resumed)
                (string-join (nreverse resumed) ", ")
+               (if failed
+                   (format "; failed: %s" (string-join (nreverse failed) ", "))
+                 "")
                (if skipped
                    (format "; not on deck: %s" (string-join skipped ", "))
                  "")))))
+
+(defcustom bebop-revive-on-startup t
+  "Non-nil means Emacs startup revives the previous boot's sessions."
+  :type 'boolean
+  :group 'bebop)
+
+(defcustom bebop-revive-delay 30
+  "Seconds after startup before the automatic revive."
+  :type 'number
+  :group 'bebop)
+
+(defun bebop--revive-marker (boot)
+  "The file that records BOOT's automatic revive."
+  (expand-file-name (concat boot ".revived") bebop-live-snapshot-dir))
+
+(defun bebop-auto-revive ()
+  "Revive the previous boot's sessions, once per boot."
+  (let ((boot (bebop--boot-id)))
+    (when (and boot (not (file-exists-p (bebop--revive-marker boot))))
+      (let ((result (condition-case err
+                        (if (bebop--previous-live-snapshot)
+                            (bebop-revive)
+                          "No live snapshot from an earlier boot")
+                      (error (format "Revive failed: %s"
+                                     (error-message-string err))))))
+        (make-directory bebop-live-snapshot-dir t)
+        (with-temp-file (bebop--revive-marker boot)
+          (insert result "\n"))
+        (dolist (old (directory-files bebop-live-snapshot-dir t
+                                      "\\`[0-9]+\\.revived\\'"))
+          (unless (equal (file-name-base old) boot)
+            (delete-file old)))))))
+
+(defun bebop--schedule-auto-revive ()
+  "Run `bebop-auto-revive' after `bebop-revive-delay', when enabled."
+  (when bebop-revive-on-startup
+    (run-with-timer bebop-revive-delay nil #'bebop-auto-revive)))
+
+(add-hook 'emacs-startup-hook #'bebop--schedule-auto-revive 90)
 
 (defun bebop-associate-chart (name)
   "Associate an org doc as the chart for session NAME.
